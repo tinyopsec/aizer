@@ -7,7 +7,7 @@ MANPREFIX = ${PREFIX}/share/man
 MANDIR = ${MANPREFIX}/man1
 
 # per-OS include/lib paths, pick your block:
-# Linux (active)
+# Linux (active):
 INCS = $(shell pkg-config --cflags freetype2 fontconfig)
 LIBS = $(shell pkg-config --libs freetype2 fontconfig) -lwayland-client -lxkbcommon
 # FreeBSD / DragonFly:
@@ -17,7 +17,8 @@ LIBS = $(shell pkg-config --libs freetype2 fontconfig) -lwayland-client -lxkbcom
 #INCS = -I/usr/pkg/include -I/usr/pkg/include/freetype2
 #LIBS = -L/usr/pkg/lib -lfreetype -lfontconfig -lwayland-client -lxkbcommon
 
-CPPFLAGS = -D_DEFAULT_SOURCE -D_BSD_SOURCE -D_POSIX_C_SOURCE=200809L -DVERSION=\"${VERSION}\"
+# _POSIX_C_SOURCE hides BSD declarations (memfd_create, flock) on FreeBSD.
+CPPFLAGS = -D_DEFAULT_SOURCE -D_BSD_SOURCE -DVERSION=\"${VERSION}\"
 CFLAGS = -std=c23 -pedantic -Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wshadow -fno-common -O2 -flto ${INCS} ${CPPFLAGS}
 LDFLAGS = -flto ${LIBS}
 DBGFLAGS = -std=c23 -pedantic -Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wshadow -fno-common -g -O0 ${INCS} ${CPPFLAGS}
@@ -49,16 +50,16 @@ aizer_dbg: ${SRC} aizer.h ${GEN_H}
 	${CC} ${DBGFLAGS} -o $@ ${SRC} ${LIBS}
 
 wlr-layer-shell-unstable-v1-client-protocol.h: wlr-layer-shell-unstable-v1.xml
-	${SCANNER} client-header $< $@
+	${SCANNER} client-header wlr-layer-shell-unstable-v1.xml wlr-layer-shell-unstable-v1-client-protocol.h
 
 wlr-layer-shell-unstable-v1-protocol.c: wlr-layer-shell-unstable-v1.xml
-	${SCANNER} private-code $< $@
+	${SCANNER} private-code wlr-layer-shell-unstable-v1.xml wlr-layer-shell-unstable-v1-protocol.c
 
 xdg-shell-client-protocol.h: xdg-shell.xml
-	${SCANNER} client-header $< $@
+	${SCANNER} client-header xdg-shell.xml xdg-shell-client-protocol.h
 
 xdg-shell-protocol.c: xdg-shell.xml
-	${SCANNER} private-code $< $@
+	${SCANNER} private-code xdg-shell.xml xdg-shell-protocol.c
 
 dist: clean
 	mkdir aizer-${VERSION}

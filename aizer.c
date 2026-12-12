@@ -27,14 +27,15 @@
 #include <fontconfig/fontconfig.h>
 
 struct app {
-	char name[96], gen[96], id[128];
+	char name[96], gen[96], id[256];
 	char *exec;
+	char rank;
 };
 
 static struct app *apps;
 static int napps, capapps;
 static int *match;
-static int nmatch, sel;
+static int nmatch, sel, top;
 static char query[QUERY_MAX];
 
 static struct wl_display *dpy;
@@ -53,7 +54,13 @@ static struct xkb_state *xkbs;
 static int running = 1, configured, redraw, blink = 1, busy;
 static uint32_t rep_key;
 static uint64_t rep_at, rep_step = 40;
+static int rep_ok = 1, rep_fast;
 static int lockfd = -1;
+
+_Static_assert(BLINK_MS >= 1, "BLINK_MS must be positive");
+_Static_assert(WIDGET_W > 0 && WIDGET_H > 0 && ROW_H > 0, "widget size must be positive");
+_Static_assert(MAX_ROWS > 0 && QUERY_MAX > 1, "limits must be positive");
+_Static_assert(CURSOR_W > 0 && CURSOR_H > 0, "cursor size must be positive");
 
 static FT_Library ft;
 static FT_Face face;
@@ -65,6 +72,20 @@ rect(int x, int y, int w, int h, uint32_t c)
 	uint32_t v = c << 24 | c >> 8;
 	int i;
 
+	if (x < 0) {
+		w += x;
+		x = 0;
+	}
+	if (y < 0) {
+		h += y;
+		y = 0;
+	}
+	if (w <= 0 || h <= 0 || x >= WIDGET_W || y >= WIDGET_H)
+		return;
+	if (x + w > WIDGET_W)
+		w = WIDGET_W - x;
+	if (y + h > WIDGET_H)
+		h = WIDGET_H - y;
 	while (h-- > 0) {
 		for (i = 0; i < w; i++)
 			px[y * WIDGET_W + x + i] = v;
@@ -113,31 +134,45 @@ glyph(int x, int ytop, uint32_t cp, uint32_t c)
 	int bx, by, row, col;
 	unsigned a;
 
-	if (FT_Load_Char(face, cp, FT_LOAD_RENDER))
-		return FONT_SIZE / 2;
+	if (FT_Load_Char(face, cp, FT_LOAD_RENDER |
+	    (FONT_CRISP == 2 ? FT_LOAD_TARGET_LIGHT : 0)))
+		return (FONT_SIZE / 2) << 6;
 	b = &face->glyph->bitmap;
 	bx = x + face->glyph->bitmap_left;
 	by = ytop + asc - face->glyph->bitmap_top;
 	for (row = 0; row < (int)b->rows; row++)
 		for (col = 0; col < (int)b->width; col++) {
 			a = b->buffer[row * b->pitch + col];
+			if (FONT_CRISP == 1)
+				a = a > 127 ? 255 : 0;
+			else if (FONT_CRISP == 2 && a)
+				a = a * (a + 128) / 383;
 			if (a)
 				blend(bx + col, by + row, c, a);
 		}
-	return (int)(face->glyph->advance.x >> 6);
+	return (int)face->glyph->advance.x;
 }
 
-/* draw one line, clip at the right edge, return pen x */
+/* draw one line, clip at the right edge, return pen x.
+ * pen stays in 26.6 so advances do not drift, glyphs draw rounded. */
 static int
 text(int x, int ytop, const char *s, uint32_t c)
 {
 	uint32_t cp;
+	FT_Vector delta;
+	FT_UInt prev = 0, idx;
+	int pen = x << 6;
 
-	while (*s && x < WIDGET_W) {
+	while (*s && (pen >> 6) < WIDGET_W) {
 		s = dec(s, &cp);
-		x += glyph(x, ytop, cp, c);
+		idx = FT_Get_Char_Index(face, cp);
+		if (prev && FT_HAS_KERNING(face) &&
+		    !FT_Get_Kerning(face, prev, idx, FT_KERNING_DEFAULT, &delta))
+			pen += (int)delta.x;
+		pen += glyph((pen + 32) >> 6, ytop, cp, c);
+		prev = idx;
 	}
-	return x;
+	return (pen + 32) >> 6;
 }
 
 static int
@@ -207,18 +242,15 @@ ci_sub(const char *h, const char *n)
 	return 1;
 }
 
-/* all space separated tokens must match name or GenericName.
- * *exact = 1 when every token is a plain substring. */
+/* all tokens must match name or GenericName: 2 exact, 1 fuzzy, 0 none */
 static int
-app_match(const struct app *a, int *exact)
+app_match(const struct app *a)
 {
 	char q[QUERY_MAX], *t;
 	int sub = 1, fuzz = 1;
 
-	if (!query[0]) {
-		*exact = 1;
-		return 1;
-	}
+	if (!query[0])
+		return 2;
 	snprintf(q, sizeof q, "%s", query);
 	for (t = strtok(q, " "); t; t = strtok(NULL, " ")) {
 		if (!ci_has(a->name, t) && !(a->gen[0] && ci_has(a->gen, t)))
@@ -226,24 +258,24 @@ app_match(const struct app *a, int *exact)
 		if (!ci_sub(a->name, t) && !(a->gen[0] && ci_sub(a->gen, t)))
 			fuzz = 0;
 	}
-	*exact = sub;
-	return sub || fuzz;
+	return sub ? 2 : fuzz ? 1 : 0;
 }
 
 /* exact substring matches first, then fuzzy */
 static void
 refilter(void)
 {
-	int i, ex;
+	int i, pass;
 
 	nmatch = 0;
 	sel = 0;
+	top = 0;
 	for (i = 0; i < napps; i++)
-		if (app_match(&apps[i], &ex) && ex)
-			match[nmatch++] = i;
-	for (i = 0; i < napps; i++)
-		if (app_match(&apps[i], &ex) && !ex)
-			match[nmatch++] = i;
+		apps[i].rank = (char)app_match(&apps[i]);
+	for (pass = 2; pass >= 1; pass--)
+		for (i = 0; i < napps; i++)
+			if (apps[i].rank == pass)
+				match[nmatch++] = i;
 }
 
 static void
@@ -272,7 +304,7 @@ have_bin(const char *bin)
 	const char *path = getenv("PATH");
 	char *copy, *p;
 
-	if (bin[0] == '/')
+	if (strchr(bin, '/'))
 		return access(bin, X_OK) == 0;
 	if (!path || !(copy = strdup(path)))
 		return 0;
@@ -311,13 +343,14 @@ static void
 parse_desktop(const char *path, const char *id)
 {
 	FILE *f = fopen(path, "r");
-	char line[512], name[96] = "", gen[96] = "", *exe = NULL, *eq, *v;
+	char *line = NULL, name[96] = "", gen[96] = "", *exe = NULL, *eq, *v;
+	size_t cap = 0;
 	int entry = 0, skip = 0, app = 1;
 
 	if (!f)
 		return;
-	while (fgets(line, sizeof line, f)) {
-		line[strcspn(line, "\n")] = 0;
+	while (getline(&line, &cap, f) >= 0) {
+		line[strcspn(line, "\r\n")] = 0;
 		if (line[0] == '[') {
 			entry = !strcmp(line, "[Desktop Entry]");
 			continue;
@@ -332,7 +365,7 @@ parse_desktop(const char *path, const char *id)
 			snprintf(name, sizeof name, "%s", v);
 		else if (!strcmp(line, "GenericName") && !gen[0])
 			snprintf(gen, sizeof gen, "%s", v);
-		else if (!strcmp(line, "Exec") && !exe)
+		else if (!strcmp(line, "Exec") && !exe && v[0])
 			exe = strdup(v);
 		else if (!strcmp(line, "NoDisplay") || !strcmp(line, "Hidden")) {
 			if (!strcmp(v, "true"))
@@ -341,6 +374,7 @@ parse_desktop(const char *path, const char *id)
 			skip = 1;
 	}
 	fclose(f);
+	free(line);
 	if (skip || !app || !name[0] || !exe) {
 		free(exe);
 		return;
@@ -359,7 +393,7 @@ scan_dir(const char *dir, const char *base)
 {
 	DIR *d = opendir(dir);
 	struct dirent *e;
-	char path[1024], id[128];
+	char path[1024], id[256];
 	struct stat st;
 	size_t n;
 	int i;
@@ -372,8 +406,11 @@ scan_dir(const char *dir, const char *base)
 		snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
 		if (stat(path, &st) < 0)
 			continue;
-		if (base)
-			snprintf(id, sizeof id, "%s-%s", base, e->d_name);
+		if (base) {
+			if (snprintf(id, sizeof id, "%s-%s", base, e->d_name) >=
+			    (int)sizeof id)
+				continue;
+		}
 		else
 			snprintf(id, sizeof id, "%s", e->d_name);
 		if (S_ISDIR(st.st_mode)) {
@@ -425,13 +462,13 @@ scan(void)
 		scan_root("/usr/local/share");
 		scan_root("/usr/share");
 	}
-	/* posix and BSD extras, id dedup makes repeats free */
+	/* posix and BSD extras */
 	scan_root("/usr/pkg/share");
 	scan_root("/opt/local/share");
 }
 
 #if LIST_PATH_EXEC
-/* every executable in $PATH, dedup by name, PATH order kept */
+/* every executable in $PATH, dedup by name */
 static void
 scan_path(void)
 {
@@ -439,7 +476,7 @@ scan_path(void)
 	char *copy, *p, full[1024];
 	struct dirent *e;
 	struct stat st;
-	int start = napps, i, dup;
+	int i, dup;
 	DIR *d;
 
 	if (!env || !(copy = strdup(env)))
@@ -455,11 +492,15 @@ scan_path(void)
 			    !(st.st_mode & S_IXUSR))
 				continue;
 			dup = 0;
-			for (i = start; i < napps; i++)
+			for (i = 0; i < napps; i++)
 				if (!strcmp(apps[i].name, e->d_name))
 					dup = 1;
-			if (!dup)
-				add_app(e->d_name, "", strdup(full), "");
+			if (!dup) {
+				char *exe = strdup(full);
+
+				if (exe)
+					add_app(e->d_name, "", exe, "");
+			}
 		}
 		closedir(d);
 	}
@@ -474,29 +515,45 @@ cmp_app(const void *a, const void *b)
 	    ((const struct app *)b)->name);
 }
 
-/* split in place, fork, exec, close launcher */
+/* split in place, fork, exec, close only after exec succeeds */
 static void
 run(char *cmd)
 {
 	char *av[64], *t;
-	int n = 0;
+	char mark;
+	int fds[2], n = 0;
 	pid_t p;
+	ssize_t r;
 
 	for (t = strtok(cmd, " \t"); t && n < 63; t = strtok(NULL, " \t"))
 		av[n++] = t;
 	av[n] = NULL;
-	if (n) {
-		p = fork();
-		if (p == 0) {
-			setsid();
-			execvp(av[0], av);
-			perror("aizer");
-			_exit(127);
-		}
-		if (p > 0)
-			running = 0;
+	if (!n || pipe2(fds, O_CLOEXEC) < 0) {
+		free(cmd);
+		return;
 	}
+	p = fork();
+	if (p == 0) {
+		close(fds[0]);
+		setsid();
+		execvp(av[0], av);
+		perror("aizer");
+		(void)!write(fds[1], "x", 1);
+		_exit(127);
+	}
+	close(fds[1]);
+	if (p < 0) {
+		close(fds[0]);
+		free(cmd);
+		return;
+	}
+	do
+		r = read(fds[0], &mark, 1);
+	while (r < 0 && errno == EINTR);
+	close(fds[0]);
 	free(cmd);
+	if (r <= 0)
+		running = 0;
 }
 
 static void
@@ -506,16 +563,14 @@ launch(void)
 
 	if (sel < 0 || sel >= nmatch)
 		return;
-	if ((e = strdup(apps[match[sel]].exec))) {
-		clean_exec(e);
+	if ((e = strdup(apps[match[sel]].exec)))
 		run(e);
-	}
 }
 
 static void
 draw(void)
 {
-	int i, top = sel >= MAX_ROWS ? sel - MAX_ROWS + 1 : 0;
+	int i;
 	int y, x, on;
 
 	rect(0, 0, WIDGET_W, WIDGET_H,
@@ -572,8 +627,12 @@ create_buffer(void)
 	struct wl_buffer *b;
 	void *p;
 
-	if (fd < 0 || ftruncate(fd, (off_t)sz) < 0)
+	if (fd < 0)
 		return NULL;
+	if (ftruncate(fd, (off_t)sz) < 0) {
+		close(fd);
+		return NULL;
+	}
 	p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (p == MAP_FAILED) {
 		close(fd);
@@ -594,6 +653,8 @@ kb_keymap(void *data, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
     uint32_t size)
 {
 	char *s;
+	struct xkb_keymap *nm;
+	struct xkb_state *ns;
 	(void)data;
 	(void)k;
 	if (fmt != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
@@ -604,13 +665,20 @@ kb_keymap(void *data, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
 	close(fd);
 	if (s == MAP_FAILED)
 		return;
-	xkb_state_unref(xkbs);
-	xkb_keymap_unref(xkbm);
-	xkbm = xkb_keymap_new_from_string(xkbc, s, XKB_KEYMAP_FORMAT_TEXT_V1,
+	nm = xkb_keymap_new_from_string(xkbc, s, XKB_KEYMAP_FORMAT_TEXT_V1,
 	    XKB_KEYMAP_COMPILE_NO_FLAGS);
 	munmap(s, size);
-	if (xkbm)
-		xkbs = xkb_state_new(xkbm);
+	if (!nm)
+		return;
+	ns = xkb_state_new(nm);
+	if (!ns) {
+		xkb_keymap_unref(nm);
+		return;
+	}
+	xkb_state_unref(xkbs);
+	xkb_keymap_unref(xkbm);
+	xkbm = nm;
+	xkbs = ns;
 }
 
 static void
@@ -619,8 +687,12 @@ kb_repeat(void *data, struct wl_keyboard *k, int32_t rate, int32_t delay)
 	(void)data;
 	(void)k;
 	(void)delay; /* fixed REPEAT_DELAY, compositor delay ignored */
-	if (rate > 0)
-		rep_step = (uint64_t)(1000 / rate);
+	rep_ok = rate > 0;
+	if (!rep_ok) {
+		rep_key = 0;
+		return;
+	}
+	rep_step = (uint64_t)((1000 + rate - 1) / rate);
 }
 
 static uint64_t
@@ -698,6 +770,10 @@ key(uint32_t code)
 		}
 		break;
 	}
+	if (sel < top)
+		top = sel;
+	else if (sel >= top + MAX_ROWS)
+		top = sel - MAX_ROWS + 1;
 	redraw |= dirty;
 }
 
@@ -705,10 +781,19 @@ static void
 kb_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time,
     uint32_t code, uint32_t state)
 {
+	xkb_keysym_t sym;
 	(void)data; (void)k; (void)serial; (void)time;
+	if (xkbs)
+		xkb_state_update_key(xkbs, code + 8,
+		    state == WL_KEYBOARD_KEY_STATE_PRESSED ?
+		    XKB_KEY_DOWN : XKB_KEY_UP);
 	if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-		rep_key = code;
-		rep_at = now_ms() + REPEAT_DELAY;
+		sym = xkbs ? xkb_state_key_get_one_sym(xkbs, code + 8) :
+		    XKB_KEY_NoSymbol;
+		rep_fast = sym == XKB_KEY_Up || sym == XKB_KEY_Down;
+		rep_key = rep_ok ? code : 0;
+		if (rep_key)
+			rep_at = now_ms() + REPEAT_DELAY;
 		key(code);
 	} else if (code == rep_key)
 		rep_key = 0;
@@ -718,7 +803,14 @@ static void
 kb_enter(void *data, struct wl_keyboard *k, uint32_t serial,
     struct wl_surface *s, struct wl_array *keys)
 {
-	(void)data; (void)k; (void)serial; (void)s; (void)keys;
+	uint32_t *codes = keys->data;
+	size_t i;
+
+	(void)data; (void)k; (void)serial; (void)s;
+	if (!xkbs)
+		return;
+	for (i = 0; i < keys->size / sizeof(uint32_t); i++)
+		xkb_state_update_key(xkbs, codes[i] + 8, XKB_KEY_DOWN);
 }
 
 static void
@@ -732,8 +824,9 @@ static void
 kb_mods(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t dep,
     uint32_t latched, uint32_t locked, uint32_t group)
 {
-	(void)data; (void)k; (void)serial; (void)dep; (void)latched;
-	(void)locked; (void)group;
+	(void)data; (void)k; (void)serial;
+	if (xkbs)
+		xkb_state_update_mask(xkbs, dep, latched, locked, 0, 0, group);
 }
 
 static const struct wl_keyboard_listener kb_listener = {
@@ -758,8 +851,15 @@ seat_caps(void *data, struct wl_seat *s, uint32_t caps)
 	}
 }
 
+static void
+seat_name(void *data, struct wl_seat *s, const char *name)
+{
+	(void)data; (void)s; (void)name;
+}
+
 static const struct wl_seat_listener seat_listener = {
 	.capabilities = seat_caps,
+	.name = seat_name,
 };
 
 static void
@@ -772,7 +872,8 @@ reg_global(void *data, struct wl_registry *r, uint32_t name,
 	else if (!strcmp(iface, wl_shm_interface.name))
 		shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
 	else if (!strcmp(iface, wl_seat_interface.name)) {
-		seat = wl_registry_bind(r, name, &wl_seat_interface, 1);
+		seat = wl_registry_bind(r, name, &wl_seat_interface,
+		    ver < 4 ? ver : 4);
 		wl_seat_add_listener(seat, &seat_listener, NULL);
 	} else if (!strcmp(iface, zwlr_layer_shell_v1_interface.name))
 		layer = wl_registry_bind(r, name,
@@ -856,7 +957,6 @@ main(void)
 #if LIST_PATH_EXEC
 	scan_path();
 #endif
-	fprintf(stderr, "aizer: %d apps\n", napps);
 	qsort(apps, (size_t)napps, sizeof *apps, cmp_app);
 	if (!(match = calloc((size_t)(napps ? napps : 1), sizeof *match))) {
 		perror("aizer: calloc");
@@ -877,7 +977,6 @@ main(void)
 	fcntl(wl_display_get_fd(dpy), F_SETFD, FD_CLOEXEC);
 	wl_registry_add_listener(wl_display_get_registry(dpy), &reg_listener,
 	    NULL);
-	wl_display_roundtrip(dpy);
 	wl_display_roundtrip(dpy);
 	if (!comp || !shm || !seat || !layer) {
 		fprintf(stderr, "aizer: compositor lacks needed interfaces\n");
@@ -926,7 +1025,9 @@ main(void)
 			now = now_ms();
 			if (rep_key && now >= rep_at) {
 				key(rep_key);
-				rep_at = now + rep_step;
+				/* arrows repeat about 1.4 times faster */
+				rep_at = now + (rep_fast ?
+				    (rep_step * 10 + 13) / 14 : rep_step);
 			}
 			if (now >= blink_at) {
 				blink = !blink;

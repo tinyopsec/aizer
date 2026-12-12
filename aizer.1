@@ -23,12 +23,15 @@ Run
 from a key binding. A centered widget appears, the application list is
 loaded, and the launcher waits for input.
 .P
-Type to filter the list. Matching is case-insensitive and works on the
+Type to filter the list. Matching is ASCII case-insensitive and works on the
 application name and its generic name, as a substring or a subsequence.
 .P
 .TP
 .B Up, Down
 Move the selection.
+.TP
+.B Home, End
+Jump to the first or last entry.
 .TP
 .B Enter
 Launch the selected application, or a typed command line with arguments
@@ -42,7 +45,7 @@ Close without launching.
 .B Backspace
 Delete the last character.
 .P
-Held arrow keys repeat after a short delay.
+Held keys repeat after a short delay.
 .P
 The widget closes itself after a successful launch, so it does not stay
 in the background.
@@ -69,13 +72,18 @@ Row height and number of visible rows.
 .B COLOR_*
 Colors in
 .B 0xRRGGBBAA
-format.
+format. The default palette is White Magnolia, defined in
+.IR aizer.h .
 .TP
 .B BG_ALPHA
 Background alpha of the widget surface.
 .TP
 .B FONT_NAME, FONT_SIZE
 Font family and size, resolved through fontconfig.
+.TP
+.B FONT_CRISP
+Glyph edge rendering: 0 for smooth gray antialiasing, 1 for solid or empty
+edge pixels, 2 for terminal style light antialiasing.
 .TP
 .B PROMPT
 Text shown before the query.

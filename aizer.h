@@ -1,7 +1,5 @@
 /* aizer.h configuration only, data no logic. Change value, recompile.
- * Customize: colors, font, transparency (BG_ALPHA), widget size, layout,
- * prompt, mark, cursor blink, key repeat, PATH scan.
- * Geometry from ref/launcher.svg, colors from ref/PALETTE.md. */
+ * Customize: colors, font, transparency, widget size, layout, prompt. */
 #ifndef AIZER_H
 #define AIZER_H
 
@@ -11,12 +9,12 @@
 #define ROW_H 19
 #define MAX_ROWS 9
 
-/* colors 0xRRGGBBAA, palette Permafrost Dusk, see ref/PALETTE.md */
-#define COLOR_BG     0x1c2230ffu  /* widget background, Abyss */
-#define COLOR_FG     0xd3dae6ffu  /* query, selected row, cursor, Rime */
-#define COLOR_ROW    0xa99bd0ffu  /* other rows, Dusk */
-#define COLOR_ACCENT 0x7dc4b8ffu  /* prompt, Thaw */
-#define COLOR_SEL_BG 0x283042ffu  /* selection bar, Slate */
+/* colors 0xRRGGBBAA, palette White Magnolia */
+#define COLOR_BG     0x1a1d1fffu  /* widget background, Night */
+#define COLOR_FG     0xf4f5f1ffu  /* query, selected row, cursor, Petal */
+#define COLOR_ROW    0xb8bcb6ffu  /* other rows, Mist */
+#define COLOR_ACCENT 0xc98f6bffu  /* prompt, Sepal */
+#define COLOR_SEL_BG 0x4d5258ffu  /* selection bar, Slate */
 
 /* background alpha, 0xff = opaque */
 #define BG_ALPHA 0xffu
@@ -41,6 +39,7 @@
 /* font via fontconfig */
 #define FONT_NAME "Hack"
 #define FONT_SIZE 13
+#define FONT_CRISP 2      /* 0: smooth gray, 1: solid edges, 2: terminal light AA */
 
 /* input */
 #define PROMPT ">"      /* search line prompt text */
